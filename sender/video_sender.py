@@ -9,9 +9,22 @@ from gi.repository import Gst, GLib
 
 VIDEO_DEVICE = "/dev/video0"
 
-VIDEO_WIDTH = 640
-VIDEO_HEIGHT = 480
+CAMERA_WIDTH = 1280
+CAMERA_HEIGHT = 720
+CAMERA_FPS = 30
+
+
+VIDEO_WIDTH = 1280
+VIDEO_HEIGHT = 720
 VIDEO_FPS = 30
+
+SUPPORTED_VIDEO_MODES = {
+    "640x480@15": (640, 480, 15),
+    "640x480@30": (640, 480, 30),
+    "1280x720@15": (1280, 720, 15),
+    "1280x720@30": (1280, 720, 30),
+}
+
 
 VIDEO_BITRATE = 1000
 SUPPORTED_VIDEO_BITRATES = (500,1000,2000,4000)
@@ -26,11 +39,26 @@ Gst.init(None)
 
 pipeline_description = f"""
     v4l2src device={VIDEO_DEVICE} !
-    video/x-raw,format=YUY2,
-        width={VIDEO_WIDTH},
-        height={VIDEO_HEIGHT},
-        framerate={VIDEO_FPS}/1 !
+    
+    image/jpeg,
+        width={CAMERA_WIDTH},
+        height={CAMERA_HEIGHT},
+        framerate={CAMERA_FPS}/1 !
+    
+    jpegdec !
+
     videoconvert !
+
+    videoscale !
+
+    videorate !
+
+    capsfilter
+        name=output_caps
+        caps="video/x-raw,format=I420,width={VIDEO_WIDTH},height={VIDEO_HEIGHT},framerate={VIDEO_FPS}/1" !
+
+
+
     x264enc
         name=video_encoder
         tune=zerolatency
@@ -61,17 +89,43 @@ def change_video_bitrate(encoder, bitrate):
 
     return GLib.SOURCE_REMOVE
 
-def bitrate_input_worker(encoder, loop):
+def change_video_mode(capsfilter, width, height, fps):
+
+    caps = Gst.Caps.from_string(
+        f"video/x-raw,"
+        f"format=I420,"
+        f"width={width},"
+        f"height={height},"
+        f"framerate={fps}/1"
+    )
+
+    if caps is None or not caps.is_fixed():
+        print("\nInvalid video caps.")
+        return GLib.SOURCE_REMOVE
+
+    capsfilter.set_property("caps", caps)
+
+    print(
+        f"\nRequested Video Mode: "
+        f"{width}x{height} @ {fps} FPS"
+    )
+
+    return GLib.SOURCE_REMOVE
+
+
+
+def bitrate_input_worker(encoder, capsfilter, loop):
 
     while True:
 
         try:
             command = input(
-                "\nEnter new Video Bitrate"
-                "(500/1000/2000/4000 Kbps)"
-                "or 'q' to quit: "
+                "\nEnter Bitrate (500/1000/2000/4000 Kbps)"
+                " or Video Mode (640x480@15, 640x480@30,"
+                " 1280x720@15, 1280x720@30)"
+                " or 'q' to quit: "
             ).strip().lower()
-        
+
         except EOFError:
             GLib.idle_add(loop.quit)
             break
@@ -81,14 +135,29 @@ def bitrate_input_worker(encoder, loop):
             GLib.idle_add(loop.quit)
             break
 
+
+
+        if command in SUPPORTED_VIDEO_MODES:
+
+            width, height, fps = SUPPORTED_VIDEO_MODES[command]
+
+            GLib.idle_add(
+                change_video_mode,
+                capsfilter,
+                width,
+                height,
+                fps
+            )
+
+            continue
+
+
+
         try:
             bitrate = int(command)
 
         except ValueError:
-            print(
-                "Invalid input"
-                "Enter 500, 1000, 2000 or 4000"
-            )
+            print("Invalid input.")
             continue
 
         if bitrate not in SUPPORTED_VIDEO_BITRATES:
@@ -103,6 +172,7 @@ def bitrate_input_worker(encoder, loop):
             encoder,
             bitrate
         )
+
 
 
 def on_message(bus, message, loop):
@@ -128,6 +198,12 @@ def main():
         pipeline = Gst.parse_launch(pipeline_description)
 
         encoder = pipeline.get_by_name("video_encoder")
+        capsfilter = pipeline.get_by_name("output_caps")
+
+        if encoder is None or capsfilter is None:
+            print("Failed to find Video Encoder or Output Caps.")
+            pipeline.set_state(Gst.State.NULL)
+            return 1
 
         if encoder is None:
             print("Failed to find H.264 Encoder")
@@ -170,11 +246,12 @@ def main():
 
         input_thread = threading.Thread(
             target=bitrate_input_worker,
-            args=(encoder, loop),
+            args=(encoder, capsfilter, loop),
             daemon=True
         )
 
         input_thread.start()
+
         loop.run()
 
         
