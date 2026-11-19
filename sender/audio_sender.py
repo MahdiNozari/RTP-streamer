@@ -1,11 +1,14 @@
 import sys
 import gi
+import threading
+
 
 gi.require_version("Gst", "1.0")
 
 from gi.repository import Gst, GLib
 
 AUDIO_BITRATE = 64000
+SUPPORTED_AUDIO_BITRATES = (32000,64000,128000)
 
 AUDIO_SAMPLE_RATE = 48000
 AUDIO_CHANNELS = 2
@@ -36,6 +39,7 @@ pipeline_description = f"""
         channels={AUDIO_CHANNELS} !
     
     opusenc
+        name=audio_encoder
         bitrate={AUDIO_BITRATE}
         frame-size={AUDIO_FRAME_SIZE} !
     
@@ -48,6 +52,49 @@ pipeline_description = f"""
         sync=false
         async=false
 """
+
+def change_audio_bitrate(encoder, bitrate):
+    encoder.set_property("bitrate", bitrate)
+    current_bitrate = encoder.get_property("bitrate")
+    print(
+        f"\nAudio Bitrate changed to"
+        f"{current_bitrate // 1000} Kbps"
+    )
+    
+    return GLib.SOURCE_REMOVE
+
+
+def bitrate_input_worker(encoder, loop):
+    while True:
+        command = input(
+            "\nEnter new Bitrate (32/64/128 Kbps)"
+            "or 'q' to quit: "
+        ).strip().lower()
+
+        if command == "q":
+            print("\nStopping Audio Sender...")
+            GLib.idle_add(loop.quit)
+            break
+
+        try:
+            bitrate_kbps = int(command)
+        
+        except ValueError:
+            print("Invalid input.Enter 32, 64 or 128")
+            continue
+
+        bitrate = bitrate_kbps * 1000
+
+        if bitrate not in SUPPORTED_AUDIO_BITRATES:
+            print("Supported Bitrates: 32, 64, 128 Kbps")
+            continue
+
+        GLib.idle_add(
+            change_audio_bitrate,
+            encoder,
+            bitrate
+        )
+
 
 def on_message(bus, message, context):
     message_type = message.type
@@ -76,6 +123,14 @@ def main():
     except GLib.Error as error:
         print(f"Pipeline creation failed : {error}")
         return 1
+    
+    encoder = pipeline.get_by_name("audio_encoder")
+
+    if encoder is None:
+        print("Failed to find Opus Encoder.")
+        pipeline.set_state(Gst.State.NULL)
+        return 1
+    
     
     context = {
         "loop" : GLib.MainLoop(),
@@ -109,7 +164,15 @@ def main():
 
         print(f"Payload Type: {PAYLOAD_TYPE}")
 
-        print("Press Ctrl+C to stop.")
+
+
+        input_thread = threading.Thread(
+            target=bitrate_input_worker,
+            args=(encoder, loop),
+            daemon=True
+        )
+
+        input_thread.start()
 
         loop.run()
 
