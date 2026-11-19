@@ -1,5 +1,7 @@
 import sys
 import gi
+import threading
+
 
 gi.require_version("Gst", "1.0")
 from gi.repository import Gst, GLib
@@ -12,6 +14,7 @@ VIDEO_HEIGHT = 480
 VIDEO_FPS = 30
 
 VIDEO_BITRATE = 1000
+SUPPORTED_VIDEO_BITRATES = (500,1000,2000,4000)
 
 DESTINATION_HOST = "127.0.0.1"
 DESTINATION_PORT = 5004
@@ -29,6 +32,7 @@ pipeline_description = f"""
         framerate={VIDEO_FPS}/1 !
     videoconvert !
     x264enc
+        name=video_encoder
         tune=zerolatency
         bitrate={VIDEO_BITRATE}
         speed-preset=ultrafast
@@ -44,6 +48,62 @@ pipeline_description = f"""
         async=false
 
 """
+
+
+def change_video_bitrate(encoder, bitrate):
+    encoder.set_property("bitrate", bitrate)
+    current_bitrate = encoder.get_property("bitrate")
+
+    print(
+        f"\nVideo Bitrate changed to "
+        f"{current_bitrate} Kbps"
+    )
+
+    return GLib.SOURCE_REMOVE
+
+def bitrate_input_worker(encoder, loop):
+
+    while True:
+
+        try:
+            command = input(
+                "\nEnter new Video Bitrate"
+                "(500/1000/2000/4000 Kbps)"
+                "or 'q' to quit: "
+            ).strip().lower()
+        
+        except EOFError:
+            GLib.idle_add(loop.quit)
+            break
+
+        if command == "q":
+            print("\nStopping Video Sender...")
+            GLib.idle_add(loop.quit)
+            break
+
+        try:
+            bitrate = int(command)
+
+        except ValueError:
+            print(
+                "Invalid input"
+                "Enter 500, 1000, 2000 or 4000"
+            )
+            continue
+
+        if bitrate not in SUPPORTED_VIDEO_BITRATES:
+            print(
+                "Supported Bitrates: "
+                "500, 1000, 2000, 4000 Kbps"
+            )
+            continue
+
+        GLib.idle_add(
+            change_video_bitrate,
+            encoder,
+            bitrate
+        )
+
 
 def on_message(bus, message, loop):
     message_type = message.type
@@ -66,6 +126,13 @@ def main():
 
     try:
         pipeline = Gst.parse_launch(pipeline_description)
+
+        encoder = pipeline.get_by_name("video_encoder")
+
+        if encoder is None:
+            print("Failed to find H.264 Encoder")
+            pipeline.set_state(Gst.State.NULL)
+            return 1
     
     except GLib.Error as error:
         print(f"Pipeline creation failed : {error}")
@@ -94,6 +161,20 @@ def main():
         print(f"Destination: {DESTINATION_HOST}:{DESTINATION_PORT}")
         print("Press Ctrl+C to stop.")
 
+        print(
+            "Supported Video Bitrates: "
+            "500, 1000, 2000, 4000 Kbps"
+        )
+
+        print("Enter a new Bitrate while Streaming is running.")
+
+        input_thread = threading.Thread(
+            target=bitrate_input_worker,
+            args=(encoder, loop),
+            daemon=True
+        )
+
+        input_thread.start()
         loop.run()
 
         
