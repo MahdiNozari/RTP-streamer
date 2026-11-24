@@ -66,10 +66,15 @@ def change_audio_bitrate(encoder, bitrate):
 
 def bitrate_input_worker(encoder, loop):
     while True:
-        command = input(
-            "\nEnter new Bitrate (32/64/128 Kbps)"
-            "or 'q' to quit: "
-        ).strip().lower()
+        
+        try:
+            command = input(
+                "\nEnter new Bitrate (32/64/128 Kbps) "
+                "or 'q' to quit: "
+            ).strip().lower()
+        except EOFError:
+            GLib.idle_add(loop.quit)
+            break
 
         if command == "q":
             print("\nStopping Audio Sender...")
