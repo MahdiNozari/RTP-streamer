@@ -65,7 +65,7 @@ pipeline_description = f"""
         bitrate={VIDEO_BITRATE}
         speed-preset=ultrafast
         key-int-max=30 !
-    h264parse !
+    h264parse name=video_parser !
     rtph264pay
         pt={PAYLOAD_TYPE}
         config-interval=1 !
@@ -78,18 +78,29 @@ pipeline_description = f"""
 """
 
 
-def change_video_bitrate(encoder, bitrate):
-    encoder.set_property("bitrate", bitrate)
-    current_bitrate = encoder.get_property("bitrate")
+def change_video_bitrate(state, bitrate):
+    state["bitrate"] = bitrate
+    encoder = state["encoder"]
+    encoder.set_property("bitrate",bitrate)
 
-    print(
-        f"\nVideo Bitrate changed to "
-        f"{current_bitrate} Kbps"
-    )
+    print(f"\nVideo bitrate changed to {encoder.get_property('bitrate')} Kbps")
+    return GLib.SOURCE_REMOVE
+
+
+
+def print_encoder_caps(state):
+    pad = state["encoder"].get_static_pad("sink")
+    caps = pad.get_current_caps()
+
+    if caps is None:
+        print("\nEncoder caps: None")
+    else:
+        print(f"\nEncoder caps: {caps.to_string()}")
 
     return GLib.SOURCE_REMOVE
 
-def change_video_mode(capsfilter, width, height, fps):
+
+def change_video_mode(state, capsfilter, width, height, fps):
 
     caps = Gst.Caps.from_string(
         f"video/x-raw,"
@@ -104,6 +115,7 @@ def change_video_mode(capsfilter, width, height, fps):
         return GLib.SOURCE_REMOVE
 
     capsfilter.set_property("caps", caps)
+    GLib.timeout_add(500, print_encoder_caps, state)
 
     print(
         f"\nRequested Video Mode: "
@@ -114,7 +126,7 @@ def change_video_mode(capsfilter, width, height, fps):
 
 
 
-def bitrate_input_worker(encoder, capsfilter, loop):
+def bitrate_input_worker(state, capsfilter, loop):
 
     while True:
 
@@ -129,6 +141,7 @@ def bitrate_input_worker(encoder, capsfilter, loop):
         except EOFError:
             GLib.idle_add(loop.quit)
             break
+        
 
         if command == "q":
             print("\nStopping Video Sender...")
@@ -143,6 +156,7 @@ def bitrate_input_worker(encoder, capsfilter, loop):
 
             GLib.idle_add(
                 change_video_mode,
+                state,
                 capsfilter,
                 width,
                 height,
@@ -169,7 +183,7 @@ def bitrate_input_worker(encoder, capsfilter, loop):
 
         GLib.idle_add(
             change_video_bitrate,
-            encoder,
+            state,
             bitrate
         )
 
@@ -205,16 +219,18 @@ def main():
             pipeline.set_state(Gst.State.NULL)
             return 1
 
-        if encoder is None:
-            print("Failed to find H.264 Encoder")
-            pipeline.set_state(Gst.State.NULL)
-            return 1
     
     except GLib.Error as error:
         print(f"Pipeline creation failed : {error}")
         return 1
     
     loop = GLib.MainLoop()
+
+    state = {
+        "pipeline": pipeline,
+        "encoder": encoder,
+        "bitrate": VIDEO_BITRATE
+    }
 
     bus = pipeline.get_bus()
     bus.add_signal_watch()
@@ -246,7 +262,7 @@ def main():
 
         input_thread = threading.Thread(
             target=bitrate_input_worker,
-            args=(encoder, capsfilter, loop),
+            args=(state, capsfilter, loop),
             daemon=True
         )
 
