@@ -1,5 +1,8 @@
 import sys
 import gi
+import threading
+
+
 gi.require_version("Gst", "1.0")
 from gi.repository import Gst, GLib
 
@@ -12,6 +15,19 @@ CLOCK_RATE = 48000
 AUDIO_CHANNELS = 2
 
 JITTER_BUFFER_LATENCY = 200
+SUPPORTED_LATENCIES=(20, 50, 100, 200, 500)
+
+if len(sys.argv) > 1:
+    try:
+        value = int(sys.argv[1])
+    except ValueError:
+        value = None
+    
+    if value in SUPPORTED_LATENCIES:
+        JITTER_BUFFER_LATENCY = value
+    else:
+        print("Supported latencies: 20, 50, 100, 200, 500")
+        sys.exit(1)
 
 Gst.init(None)
 
@@ -54,10 +70,46 @@ def on_message(bus, message, context):
         loop.quit()
     
     elif message_type == Gst.MessageType.EOS:
-        print("\nEnf of stream")
+        print("\nEnd of stream")
         
         loop.quit()
     
+
+def change_latency(jitter, value):
+    jitter.set_property("latency", value)
+    print(
+        f"\nJitter Buffer Latency changed to "
+        f"{jitter.get_property('latency')} ms"
+    )
+    return GLib.SOURCE_REMOVE
+
+def latency_input_worker(jitter, loop):
+    while True:
+        try:
+            command = input(
+                "\nEnter Latency (20/50/100/200/500 ms) or 'q': "
+            ).strip().lower()
+        except EOFError:
+            GLib.idle_add(loop.quit)
+            break
+
+        if command == "q":
+            GLib.idle_add(loop.quit)
+            break
+
+        try:
+            value = int(command)
+        except ValueError:
+            print("Invalid input.")
+            continue
+
+        if value not in SUPPORTED_LATENCIES:
+            print("Supported: 20, 50, 100, 200, 500")
+            continue
+
+        GLib.idle_add(change_latency, jitter, value)
+
+
 def main():
     print("Starting Audio Receiver...")
 
@@ -79,6 +131,11 @@ def main():
     bus.add_signal_watch()
     bus.connect("message", on_message, context)
 
+    jitter = pipeline.get_by_name("audio_jitter_buffer")
+
+    if jitter is None:
+        print("Failed to find jitter buffer.")
+        return 1
 
     try : 
         result = pipeline.set_state(Gst.State.PLAYING)
@@ -107,6 +164,13 @@ def main():
         print("Waiting for RTP audio packets...")
         print("Press Ctrl+C to stop.")
 
+
+        threading.Thread(
+            target=latency_input_worker,
+            args=(jitter, loop),
+            daemon=True
+        ).start()
+        
         loop.run()
 
     except KeyboardInterrupt:

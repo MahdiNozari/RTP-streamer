@@ -57,7 +57,7 @@ def change_audio_bitrate(encoder, bitrate):
     encoder.set_property("bitrate", bitrate)
     current_bitrate = encoder.get_property("bitrate")
     print(
-        f"\nAudio Bitrate changed to"
+        f"\nAudio Bitrate changed to "
         f"{current_bitrate // 1000} Kbps"
     )
     
