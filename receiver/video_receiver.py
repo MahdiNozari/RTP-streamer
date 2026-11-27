@@ -126,7 +126,7 @@ def main():
 
     bus.connect("message", on_message, context)
 
-    jitter = pipeline.get_by_name("audio_jitter_buffer")
+    jitter = pipeline.get_by_name("video_jitter_buffer")
 
     if jitter is None:
         print("Failed to find jitter buffer")
