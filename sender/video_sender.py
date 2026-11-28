@@ -69,12 +69,32 @@ pipeline_description = f"""
     rtph264pay
         pt={PAYLOAD_TYPE}
         config-interval=1 !
+    rtpbin.send_rtp_sink_0
+    
+    rtpbin
+        name=rtpbin
+    
+    rtpbin.send_rtp_src_0 !
+
     udpsink
         host={DESTINATION_HOST}
         port={DESTINATION_PORT}
         sync=false
         async=false
+    
+    rtpbin.send_rtcp_src_0 !
 
+    udpsink
+        host={DESTINATION_HOST}
+        port=5005
+        sync=false
+        async=false
+
+    udpsrc
+        port=5007 !
+    
+    rtpbin.recv_rtcp_sink_0
+    
 """
 
 
@@ -205,6 +225,8 @@ def on_message(bus, message, loop):
 
         loop.quit()
 
+
+
 def main():
     print("Starting Video Sender...")
 
@@ -259,7 +281,8 @@ def main():
         )
 
         print("Enter a new Bitrate while Streaming is running.")
-
+        
+        
         input_thread = threading.Thread(
             target=bitrate_input_worker,
             args=(state, capsfilter, loop),

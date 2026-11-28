@@ -27,6 +27,11 @@ if len(sys.argv) > 1 :
 Gst.init(None)
 
 pipeline_description = f"""
+    rtpbin
+        name=rtpbin
+        latency={JITTER_BUFFER_LATENCY}
+        do-lost=true
+
     udpsrc
         address={LISTEN_ADDRESS}
         port={LISTEN_PORT}
@@ -35,23 +40,27 @@ pipeline_description = f"""
             encoding-name=(string)H264,
             payload=(int){PAYLOAD_TYPE},
             clock-rate=(int){CLOCK_RATE}" !
-    
-    
-    rtpjitterbuffer
-        name=video_jitter_buffer
-        latency={JITTER_BUFFER_LATENCY}
-        do-lost=true !
-    
+    rtpbin.recv_rtp_sink_0
+
+    udpsrc
+        address={LISTEN_ADDRESS}
+        port=5005
+        caps="application/x-rtcp" !
+    rtpbin.recv_rtcp_sink_0
+
+    rtpbin.send_rtcp_src_0 !
+    udpsink
+        host=127.0.0.1
+        port=5007
+        sync=false
+        async=false
+
+    rtpbin. !
     rtph264depay !
-
     h264parse !
-
     avdec_h264 !
-
     videoconvert !
-
     autovideosink sync=true
-
 """
 
 def on_message(bus, message, context):
@@ -103,6 +112,21 @@ def latency_input_worker(jitter, loop):
         GLib.idle_add(change_latency, jitter, value)
 
 
+def print_stats(jitter):
+    stats = jitter.get_property("stats")
+    pushed = stats.get_value("num-pushed")
+    lost = stats.get_value("num-lost")
+    late = stats.get_value("num-late")
+    avg_jitter_ms = stats.get_value("avg-jitter") / 1_000_000
+
+    print(
+        f"[Buffer] pushed={pushed} lost={lost} "
+        f"late={late} jitter={avg_jitter_ms:.2f} ms"
+    )
+    return True
+
+
+
 def main():
     print("Starting Video Receiver...")
 
@@ -126,7 +150,7 @@ def main():
 
     bus.connect("message", on_message, context)
 
-    jitter = pipeline.get_by_name("video_jitter_buffer")
+    jitter = pipeline.get_by_name("rtpbin")
 
     if jitter is None:
         print("Failed to find jitter buffer")
@@ -156,6 +180,8 @@ def main():
         print("Waiting for RTP packets...")
         print("Press Ctrl+C to stop.")
         
+
+        # GLib.timeout_add_seconds(5, print_stats, jitter)
 
         threading.Thread(
             target=latency_input_worker,

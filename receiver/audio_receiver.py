@@ -110,6 +110,21 @@ def latency_input_worker(jitter, loop):
         GLib.idle_add(change_latency, jitter, value)
 
 
+def print_stats(jitter):
+    stats = jitter.get_property("stats")
+
+    pushed = stats.get_value("num-pushed")
+    lost = stats.get_value("num-lost")
+    late = stats.get_value("num-late")
+    avg_jitter_ms = stats.get_value("avg-jitter") / 1_000_000
+
+    print(
+        f"[Buffer] pushed={pushed} lost={lost} "
+        f"late={late} jitter={avg_jitter_ms:.2f} ms"
+    )
+    return True
+
+
 def main():
     print("Starting Audio Receiver...")
 
@@ -164,6 +179,7 @@ def main():
         print("Waiting for RTP audio packets...")
         print("Press Ctrl+C to stop.")
 
+        GLib.timeout_add_seconds(5, print_stats, jitter)
 
         threading.Thread(
             target=latency_input_worker,
