@@ -29,6 +29,34 @@ if len(sys.argv) > 1:
         print("Supported latencies: 20, 50, 100, 200, 500")
         sys.exit(1)
 
+
+CAPS_BY_PT = {
+    97: (
+        "application/x-rtp,media=(string)audio,"
+        "encoding-name=(string)OPUS,payload=(int)97,"
+        "clock-rate=(int)48000,encoding-params=(string)2"
+    ),
+    0: (
+        "application/x-rtp,media=(string)audio,"
+        "encoding-name=(string)PCMU,payload=(int)0,"
+        "clock-rate=(int)8000"
+    ),
+}
+
+BRANCH_BY_PT = {
+    97: (
+        "rtpopusdepay ! opusdec ! audioconvert ! "
+        "audioresample ! autoaudiosink sync=true"
+    ),
+    0: (
+        "rtppcmudepay ! mulawdec ! audioconvert ! "
+        "audioresample ! autoaudiosink sync=true"
+    ),
+}
+
+CODEC_NAME = {97: "Opus", 0: "PCMU"}
+
+
 Gst.init(None)
 
 pipeline_description = f"""
@@ -40,12 +68,8 @@ pipeline_description = f"""
     udpsrc
         address={LISTEN_ADDRESS}
         port={LISTEN_PORT}
-        caps="application/x-rtp,
-            media=(string)audio,
-            encoding-name=(string)OPUS,
-            payload=(int){PAYLOAD_TYPE},
-            clock-rate=(int){CLOCK_RATE},
-            encoding-params=(string){AUDIO_CHANNELS}" !
+        caps="application/x-rtp,media=(string)audio" !
+
     rtpbin.recv_rtp_sink_0
 
     udpsrc
@@ -61,12 +85,6 @@ pipeline_description = f"""
         sync=false
         async=false
 
-    rtpbin. !
-    rtpopusdepay !
-    opusdec !
-    audioconvert !
-    audioresample !
-    autoaudiosink sync=true
 """
 
 def on_message(bus, message, context):
@@ -148,6 +166,50 @@ def on_new_jitterbuffer(rtpbin, jitterbuffer, session, ssrc, context):
     print(f"\nJitter buffer created (session={session}, ssrc={ssrc})")
 
 
+def on_request_pt_map(rtpbin, session, pt):
+    caps = CAPS_BY_PT.get(pt)
+    if caps is None:
+        print(f"\nUnknown payload type: {pt}")
+        return None
+    return Gst.Caps.from_string(caps)
+
+def on_buffer_seen(pad, info, data):
+    context, pt = data
+    if context.get("active_pt") != pt:
+        context["active_pt"] = pt
+        print(f"\nIncoming codec: {CODEC_NAME[pt]} (PT={pt})")
+    return Gst.PadProbeReturn.OK
+
+
+def switch_branch(context, pad, pt):
+    pipeline = context["pipeline"]
+
+    branch = Gst.parse_bin_from_description(BRANCH_BY_PT[pt], True)
+    pipeline.add(branch)
+    branch.sync_state_with_parent()
+
+    result = pad.link(branch.get_static_pad("sink"))
+    pad.add_probe(Gst.PadProbeType.BUFFER, on_buffer_seen, (context, pt))
+    if result != Gst.PadLinkReturn.OK:
+        print(f"\nLink failed: {result}")
+        return
+
+    context["branch"] = branch
+    print(f"\nCodec switched to {CODEC_NAME[pt]} (PT={pt})")
+
+
+def on_pad_added(rtpbin, pad, context):
+    name = pad.get_name()
+    if not name.startswith("recv_rtp_src_"):
+        return
+
+    pt = int(name.split("_")[-1])
+    if pt not in BRANCH_BY_PT:
+        return
+
+    switch_branch(context, pad, pt)
+
+
 def main():
     print("Starting Audio Receiver...")
 
@@ -161,8 +223,10 @@ def main():
     context = {
         "loop": GLib.MainLoop(),
         "exit_code": 0,
+        "jitterbuffer": None,
+        "pipeline": pipeline,
+        "branch": None,
     }
-
     loop = context["loop"]
 
     bus = pipeline.get_bus()
@@ -170,11 +234,13 @@ def main():
     bus.connect("message", on_message, context)
 
     jitter = pipeline.get_by_name("rtpbin")
-    jitter.connect("new-jitterbuffer", on_new_jitterbuffer, context)
-
     if jitter is None:
-        print("Failed to find jitter buffer.")
+        print("Failed to find rtpbin.")
         return 1
+
+    jitter.connect("new-jitterbuffer", on_new_jitterbuffer, context)
+    jitter.connect("request-pt-map", on_request_pt_map)
+    jitter.connect("pad-added", on_pad_added, context)
 
     try : 
         result = pipeline.set_state(Gst.State.PLAYING)
