@@ -15,6 +15,26 @@ CLOCK_RATE = 90000
 SUPPORTED_LATENCIES = (20, 50, 100, 200, 500)
 JITTER_BUFFER_LATENCY = 200
 
+CAPS_BY_PT = {
+    96: (
+        "application/x-rtp,media=(string)video,"
+        "encoding-name=(string)H264,payload=(int)96,"
+        "clock-rate=(int)90000"
+    ),
+    98: (
+        "application/x-rtp,media=(string)video,"
+        "encoding-name=(string)VP8,payload=(int)98,"
+        "clock-rate=(int)90000"
+    ),
+}
+
+BRANCH_BY_PT = {
+    96: "rtph264depay ! h264parse ! avdec_h264 ! videoconvert",
+    98: "rtpvp8depay ! vp8dec ! videoconvert",
+}
+
+CODEC_NAME = {96: "H.264", 98: "VP8"}
+
 if len(sys.argv) > 1 :
     value = int(sys.argv[1])
     if value in SUPPORTED_LATENCIES:
@@ -35,11 +55,7 @@ pipeline_description = f"""
     udpsrc
         address={LISTEN_ADDRESS}
         port={LISTEN_PORT}
-        caps="application/x-rtp,
-            media=(string)video,
-            encoding-name=(string)H264,
-            payload=(int){PAYLOAD_TYPE},
-            clock-rate=(int){CLOCK_RATE}" !
+        caps="application/x-rtp,media=(string)video" !
     rtpbin.recv_rtp_sink_0
 
     udpsrc
@@ -54,13 +70,12 @@ pipeline_description = f"""
         port=5007
         sync=false
         async=false
-
-    rtpbin. !
-    rtph264depay !
-    h264parse !
-    avdec_h264 !
+    
+    input-selector
+        name=vsel !
     videoconvert !
     autovideosink sync=true
+
 """
 
 def on_message(bus, message, context):
@@ -135,6 +150,59 @@ def on_new_jitterbuffer(rtpbin, jitterbuffer, session, ssrc, context):
     context["jitterbuffer"] = jitterbuffer
     print(f"\nJitter buffer created (session={session}, ssrc={ssrc})")
 
+def on_request_pt_map(rtpbin, session, pt):
+    caps = CAPS_BY_PT.get(pt)
+    if caps is None:
+        print(f"\nUnknown payload type: {pt}")
+        return None
+    return Gst.Caps.from_string(caps)
+
+
+def on_buffer_seen(pad, info, data):
+    context, pt = data
+    if context.get("active_pt") != pt:
+        context["active_pt"] = pt
+        sel_pad = context["sel_pads"].get(pt)
+        if sel_pad is not None:
+            context["vsel"].set_property("active-pad", sel_pad)
+        print(f"\nIncoming codec: {CODEC_NAME[pt]} (PT={pt})")
+    return Gst.PadProbeReturn.OK
+
+
+def switch_branch(context, pad, pt):
+    pipeline = context["pipeline"]
+    vsel = context["vsel"]
+
+    branch = Gst.parse_bin_from_description(BRANCH_BY_PT[pt], True)
+    pipeline.add(branch)
+
+    sel_pad = vsel.get_request_pad("sink_%u")
+    if branch.get_static_pad("src").link(sel_pad) != Gst.PadLinkReturn.OK:
+        print("\nLink failed: branch -> selector")
+        return
+
+    branch.sync_state_with_parent()
+
+    result = pad.link(branch.get_static_pad("sink"))
+    if result != Gst.PadLinkReturn.OK:
+        print(f"\nLink failed: {result}")
+        return
+
+    context["sel_pads"][pt] = sel_pad
+    pad.add_probe(Gst.PadProbeType.BUFFER, on_buffer_seen, (context, pt))
+
+
+def on_pad_added(rtpbin, pad, context):
+    name = pad.get_name()
+    if not name.startswith("recv_rtp_src_"):
+        return
+
+    pt = int(name.split("_")[-1])
+    if pt not in BRANCH_BY_PT:
+        return
+
+    switch_branch(context, pad, pt)
+
 
 def main():
     print("Starting Video Receiver...")
@@ -150,6 +218,8 @@ def main():
         "loop": GLib.MainLoop(),
         "exit_code": 0,
         "jitterbuffer": None,
+        "pipeline": pipeline,
+        "active_pt": None,
     }
 
     loop = context["loop"]
@@ -161,13 +231,22 @@ def main():
     bus.connect("message", on_message, context)
 
     jitter = pipeline.get_by_name("rtpbin")
-    jitter.connect("new-jitterbuffer", on_new_jitterbuffer, context)
+    
+    vsel = pipeline.get_by_name("vsel")
+    if vsel is None:
+        print("Failed to find video selector")
+        return 1
+    context["vsel"] = vsel
+    context["sel_pads"] = {}
     
     if jitter is None:
-        print("Failed to find jitter buffer")
+        print("Failed to find rtpbin")
         return 1
-    
 
+    jitter.connect("new-jitterbuffer", on_new_jitterbuffer, context)
+    jitter.connect("request-pt-map", on_request_pt_map)
+    jitter.connect("pad-added", on_pad_added, context)
+    
     try:
         result = pipeline.set_state(Gst.State.PLAYING)
 
