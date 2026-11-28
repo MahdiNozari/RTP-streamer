@@ -112,8 +112,13 @@ def latency_input_worker(jitter, loop):
         GLib.idle_add(change_latency, jitter, value)
 
 
-def print_stats(jitter):
-    stats = jitter.get_property("stats")
+def print_stats(context):
+    jb = context["jitterbuffer"]
+    if jb is None:
+        return True
+
+    stats = jb.get_property("stats")
+
     pushed = stats.get_value("num-pushed")
     lost = stats.get_value("num-lost")
     late = stats.get_value("num-late")
@@ -125,6 +130,10 @@ def print_stats(jitter):
     )
     return True
 
+
+def on_new_jitterbuffer(rtpbin, jitterbuffer, session, ssrc, context):
+    context["jitterbuffer"] = jitterbuffer
+    print(f"\nJitter buffer created (session={session}, ssrc={ssrc})")
 
 
 def main():
@@ -138,8 +147,9 @@ def main():
         return 1
     
     context = {
-        "loop" : GLib.MainLoop(),
-        "exit_code" : 0,
+        "loop": GLib.MainLoop(),
+        "exit_code": 0,
+        "jitterbuffer": None,
     }
 
     loop = context["loop"]
@@ -151,7 +161,8 @@ def main():
     bus.connect("message", on_message, context)
 
     jitter = pipeline.get_by_name("rtpbin")
-
+    jitter.connect("new-jitterbuffer", on_new_jitterbuffer, context)
+    
     if jitter is None:
         print("Failed to find jitter buffer")
         return 1
@@ -181,7 +192,7 @@ def main():
         print("Press Ctrl+C to stop.")
         
 
-        # GLib.timeout_add_seconds(5, print_stats, jitter)
+        GLib.timeout_add_seconds(5, print_stats, context)
 
         threading.Thread(
             target=latency_input_worker,

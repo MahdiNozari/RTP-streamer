@@ -24,6 +24,9 @@ PAYLOAD_TYPE = 97
 Gst.init(None)
 
 pipeline_description = f"""
+    rtpbin
+        name=rtpbin
+    
     pulsesrc !
 
     audio/x-raw,
@@ -45,12 +48,26 @@ pipeline_description = f"""
     
     rtpopuspay
         pt={PAYLOAD_TYPE} !
-    
+    rtpbin.send_rtp_sink_0
+
+    rtpbin.send_rtp_src_0 !
     udpsink
         host={DESTINATION_HOST}
         port={DESTINATION_PORT}
         sync=false
         async=false
+
+    rtpbin.send_rtcp_src_0 !
+    udpsink
+        host={DESTINATION_HOST}
+        port=5009
+        sync=false
+        async=false
+    
+    udpsrc
+        port=5011 !
+    rtpbin.recv_rtcp_sink_0
+
 """
 
 def change_audio_bitrate(encoder, bitrate):

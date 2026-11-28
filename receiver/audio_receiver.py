@@ -32,6 +32,11 @@ if len(sys.argv) > 1:
 Gst.init(None)
 
 pipeline_description = f"""
+    rtpbin
+        name=rtpbin
+        latency={JITTER_BUFFER_LATENCY}
+        do-lost=true
+
     udpsrc
         address={LISTEN_ADDRESS}
         port={LISTEN_PORT}
@@ -41,18 +46,27 @@ pipeline_description = f"""
             payload=(int){PAYLOAD_TYPE},
             clock-rate=(int){CLOCK_RATE},
             encoding-params=(string){AUDIO_CHANNELS}" !
-    
-    rtpjitterbuffer
-        name=audio_jitter_buffer
-        latency={JITTER_BUFFER_LATENCY}
-        do-lost=true !
-    
+    rtpbin.recv_rtp_sink_0
+
+    udpsrc
+        address={LISTEN_ADDRESS}
+        port=5009
+        caps="application/x-rtcp" !
+    rtpbin.recv_rtcp_sink_0
+
+    rtpbin.send_rtcp_src_0 !
+    udpsink
+        host=127.0.0.1
+        port=5011
+        sync=false
+        async=false
+
+    rtpbin. !
     rtpopusdepay !
     opusdec !
     audioconvert !
     audioresample !
     autoaudiosink sync=true
-
 """
 
 def on_message(bus, message, context):
@@ -110,8 +124,12 @@ def latency_input_worker(jitter, loop):
         GLib.idle_add(change_latency, jitter, value)
 
 
-def print_stats(jitter):
-    stats = jitter.get_property("stats")
+def print_stats(context):
+    jb = context["jitterbuffer"]
+    if jb is None:
+        return True
+
+    stats = jb.get_property("stats")
 
     pushed = stats.get_value("num-pushed")
     lost = stats.get_value("num-lost")
@@ -123,6 +141,11 @@ def print_stats(jitter):
         f"late={late} jitter={avg_jitter_ms:.2f} ms"
     )
     return True
+
+
+def on_new_jitterbuffer(rtpbin, jitterbuffer, session, ssrc, context):
+    context["jitterbuffer"] = jitterbuffer
+    print(f"\nJitter buffer created (session={session}, ssrc={ssrc})")
 
 
 def main():
@@ -146,7 +169,8 @@ def main():
     bus.add_signal_watch()
     bus.connect("message", on_message, context)
 
-    jitter = pipeline.get_by_name("audio_jitter_buffer")
+    jitter = pipeline.get_by_name("rtpbin")
+    jitter.connect("new-jitterbuffer", on_new_jitterbuffer, context)
 
     if jitter is None:
         print("Failed to find jitter buffer.")
@@ -179,7 +203,7 @@ def main():
         print("Waiting for RTP audio packets...")
         print("Press Ctrl+C to stop.")
 
-        GLib.timeout_add_seconds(5, print_stats, jitter)
+        GLib.timeout_add_seconds(5, print_stats, context)
 
         threading.Thread(
             target=latency_input_worker,
