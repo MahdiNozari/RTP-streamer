@@ -1,4 +1,5 @@
 import csv
+import json
 import threading
 import time
 import tkinter as tk
@@ -7,6 +8,8 @@ from tkinter import ttk
 import gi
 import psutil
 
+import netem
+
 gi.require_version("Gst", "1.0")
 from gi.repository import Gst, GLib
 
@@ -14,13 +17,15 @@ Gst.init(None)
 
 LATENCIES = (20, 50, 100, 200, 500)
 LISTEN = "0.0.0.0"
+EPOCH_FILE = "/tmp/rtp_epoch.json"
 
 
 class Receiver:
     """Generic RTP receiver: rtpbin + one decoding branch per payload type."""
 
     def __init__(self, name, rtp_port, rtcp_in, rtcp_out, caps_by_pt,
-                 branch_by_pt, codec_name, sink_description, latency, csv_file):
+                 branch_by_pt, codec_name, clock_by_pt, sink_description,
+                 latency, csv_file):
         self.name = name
         self.rtp_port = rtp_port
         self.rtcp_in = rtcp_in
@@ -28,13 +33,13 @@ class Receiver:
         self.caps_by_pt = caps_by_pt
         self.branch_by_pt = branch_by_pt
         self.codec_name = codec_name
+        self.clock_by_pt = clock_by_pt
         self.sink_description = sink_description
         self.latency = latency
         self.csv_file_name = csv_file
 
         self.pipeline = None
         self.reset_state()
-        self.stats = {}
 
     def reset_state(self):
         self.rtpbin = None
@@ -44,10 +49,18 @@ class Receiver:
         self.active_pt = None
         self.branches = {}
         self.udp_packets = 0
+        self.udp_bytes = 0
+        self.out_buffers = 0
+        self.stalls = 0
         self.last = None
+        self.last_io = None
         self.csv_handle = None
         self.csv_writer = None
         self.start_time = 0.0
+        self.epoch = None
+        self.e2e_sum = 0.0
+        self.e2e_count = 0
+        self.e2e_max = 0.0
 
     def start(self):
         if self.pipeline is not None:
@@ -73,6 +86,9 @@ class Receiver:
         rtp_src.get_static_pad("src").add_probe(
             Gst.PadProbeType.BUFFER, self._count_udp
         )
+        self.funnel.get_static_pad("src").add_probe(
+            Gst.PadProbeType.BUFFER, self._count_out
+        )
 
         self.rtpbin.connect("new-jitterbuffer", self._on_new_jb)
         self.rtpbin.connect("request-pt-map", self._on_pt_map)
@@ -83,7 +99,8 @@ class Receiver:
         self.csv_writer.writerow([
             "time_s", "codec", "pushed", "lost", "late", "jitter_ms",
             "packet_rate", "loss_percent", "cpu_percent", "buffer_ms",
-            "udp_packets",
+            "udp_packets", "throughput_kbps", "out_rate", "stalls",
+            "e2e_ms", "e2e_max_ms",
         ])
         self.start_time = time.time()
         psutil.cpu_percent(interval=None)
@@ -98,6 +115,7 @@ class Receiver:
         if self.csv_handle:
             self.csv_handle.close()
             self.csv_handle = None
+            self.csv_writer = None
 
     def set_latency(self, value):
         self.latency = value
@@ -107,6 +125,11 @@ class Receiver:
     # ---- callbacks (GStreamer threads) ----
     def _count_udp(self, pad, info):
         self.udp_packets += 1
+        self.udp_bytes += info.get_buffer().get_size()
+        return Gst.PadProbeReturn.OK
+
+    def _count_out(self, pad, info):
+        self.out_buffers += 1
         return Gst.PadProbeReturn.OK
 
     def _on_new_jb(self, rtpbin, jb, session, ssrc):
@@ -118,7 +141,46 @@ class Receiver:
 
     def _on_buffer_seen(self, pad, info, pt):
         self.active_pt = pt
+        try:
+            self._measure_e2e(info, pt)
+        except Exception:
+            pass
         return Gst.PadProbeReturn.OK
+
+    def _measure_e2e(self, info, pt):
+        epoch = self.epoch
+        clock = self.clock_by_pt.get(pt)
+        if epoch is None or clock is None:
+            return
+
+        buf = info.get_buffer()
+        if buf is None:
+            lst = info.get_buffer_list()
+            if lst is None or lst.length() == 0:
+                return
+            buf = lst.get(0)
+
+        ok, mapinfo = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            return
+        try:
+            if len(mapinfo.data) < 8:
+                return
+            ts = int.from_bytes(mapinfo.data[4:8], "big")
+        finally:
+            buf.unmap(mapinfo)
+
+        now = time.time()
+        wraps = round(((now - epoch) * clock - ts) / 2 ** 32)
+        send_time = epoch + (ts + wraps * 2 ** 32) / clock
+        latency_ms = (now - send_time) * 1000
+
+        # ignore garbage (e.g. sender running an old version)
+        if -50 < latency_ms < 60000:
+            self.e2e_sum += latency_ms
+            self.e2e_count += 1
+            if latency_ms > self.e2e_max:
+                self.e2e_max = latency_ms
 
     def _on_pad_added(self, rtpbin, pad):
         name = pad.get_name()
@@ -134,6 +196,7 @@ class Receiver:
         self.ssrc_by_pt[pt] = ssrc
         probe = Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST
 
+        # branch already exists for this payload type: only relink the new pad
         if pt in self.branches:
             sink = self.branches[pt].get_static_pad("sink")
             peer = sink.get_peer()
@@ -155,7 +218,16 @@ class Receiver:
         pad.add_probe(probe, self._on_buffer_seen, pt)
 
     # ---- metrics (call on the GLib thread) ----
+    def _load_epoch(self):
+        try:
+            with open(EPOCH_FILE) as handle:
+                self.epoch = json.load(handle).get(self.name)
+        except Exception:
+            self.epoch = None
+
     def sample(self):
+        self._load_epoch()
+
         if self.pipeline is None or self.active_pt is None:
             return None
 
@@ -181,6 +253,26 @@ class Receiver:
 
         self.last = {"time": now, "pushed": pushed, "lost": lost, "jb": jb}
 
+        throughput = out_rate = 0.0
+        io = self.last_io
+        if io is not None:
+            dt = now - io["time"]
+            if dt > 0:
+                throughput = (self.udp_bytes - io["bytes"]) * 8 / dt / 1000
+                out_rate = (self.out_buffers - io["out"]) / dt
+            if self.out_buffers == io["out"]:
+                self.stalls += 1
+        self.last_io = {"time": now, "bytes": self.udp_bytes,
+                        "out": self.out_buffers}
+
+        # end-to-end latency over this interval
+        count = self.e2e_count
+        e2e = self.e2e_sum / count if count else 0.0
+        e2e_max = self.e2e_max
+        self.e2e_sum = 0.0
+        self.e2e_count = 0
+        self.e2e_max = 0.0
+
         result = {
             "codec": self.codec_name.get(self.active_pt, "-"),
             "pushed": pushed, "lost": lost, "late": late,
@@ -188,6 +280,9 @@ class Receiver:
             "cpu": psutil.cpu_percent(interval=None),
             "latency": self.rtpbin.get_property("latency"),
             "udp": self.udp_packets,
+            "throughput": throughput, "out_rate": out_rate,
+            "stalls": self.stalls,
+            "e2e": e2e, "e2e_max": e2e_max,
         }
 
         if self.csv_writer:
@@ -195,6 +290,8 @@ class Receiver:
                 f"{now - self.start_time:.1f}", result["codec"], pushed, lost,
                 late, f"{jitter:.3f}", f"{rate:.1f}", f"{loss:.2f}",
                 f"{result['cpu']:.1f}", result["latency"], self.udp_packets,
+                f"{throughput:.1f}", f"{out_rate:.1f}", self.stalls,
+                f"{e2e:.1f}", f"{e2e_max:.1f}",
             ])
             self.csv_handle.flush()
 
@@ -219,6 +316,7 @@ def make_video_receiver(latency):
                 "capsfilter caps=video/x-raw,format=I420",
         },
         codec_name={96: "H.264", 98: "VP8"},
+        clock_by_pt={96: 90000, 98: 90000},
         sink_description="videoconvert ! videoscale ! autovideosink sync=false",
         latency=latency, csv_file="video_metrics.csv",
     )
@@ -240,6 +338,7 @@ def make_audio_receiver(latency):
                "capsfilter caps=audio/x-raw,rate=48000,channels=2",
         },
         codec_name={97: "Opus", 0: "PCMU"},
+        clock_by_pt={97: 48000, 0: 8000},
         sink_description="audioconvert ! audioresample ! autoaudiosink sync=true",
         latency=latency, csv_file="audio_metrics.csv",
     )
@@ -247,7 +346,8 @@ def make_audio_receiver(latency):
 
 class ReceiverApp:
     COLUMNS = ("codec", "pushed", "lost", "late", "jitter", "rate",
-               "loss", "cpu", "latency")
+               "loss", "cpu", "latency", "throughput", "out_rate", "stalls",
+               "e2e")
 
     def __init__(self, root):
         self.root = root
@@ -266,7 +366,10 @@ class ReceiverApp:
 
     def _call(self, func, *args):
         def wrapper():
-            func(*args)
+            try:
+                func(*args)
+            except Exception as error:
+                print(f"Error: {error}")
             return GLib.SOURCE_REMOVE
         GLib.idle_add(wrapper)
 
@@ -284,6 +387,21 @@ class ReceiverApp:
         ttk.Button(top, text="Start", command=self.start).pack(side="left", padx=5)
         ttk.Button(top, text="Stop", command=self.stop).pack(side="left", padx=5)
 
+        nf = ttk.LabelFrame(self.root, text="Network Emulation (lo)")
+        nf.pack(padx=10, pady=6, fill="x")
+
+        self.netem_var = tk.StringVar(value="clean")
+        ttk.Combobox(nf, textvariable=self.netem_var, state="readonly",
+                     values=list(netem.SCENARIOS), width=12).pack(
+            side="left", padx=6, pady=4)
+        ttk.Button(nf, text="Apply", command=self.apply_netem).pack(
+            side="left", padx=4)
+        ttk.Button(nf, text="Clear", command=self.clear_netem).pack(
+            side="left", padx=4)
+
+        self.netem_status = tk.StringVar(value="No emulation")
+        ttk.Label(nf, textvariable=self.netem_status).pack(side="left", padx=10)
+
         for title, key in (("Video", "video"), ("Audio", "audio")):
             frame = ttk.LabelFrame(self.root, text=title)
             frame.pack(padx=10, pady=6, fill="x")
@@ -299,6 +417,22 @@ class ReceiverApp:
         value = int(self.latency_var.get())
         self._call(self.video.set_latency, value)
         self._call(self.audio.set_latency, value)
+
+    def apply_netem(self):
+        name = self.netem_var.get()
+        try:
+            netem.apply(name)
+            self.netem_status.set(f"Active: {name}")
+        except Exception as error:
+            self.netem_status.set(f"Error: {error}")
+
+    def clear_netem(self):
+        try:
+            netem.clear()
+            self.netem_var.set("clean")
+            self.netem_status.set("No emulation")
+        except Exception as error:
+            self.netem_status.set(f"Error: {error}")
 
     def start(self):
         value = int(self.latency_var.get())
@@ -330,6 +464,9 @@ class ReceiverApp:
             "loss": f"{data['loss']:.1f}%",
             "cpu": f"{data['cpu']:.0f}%",
             "latency": f"{data['latency']} ms",
+            "throughput": f"{data['throughput']:.0f} kbps",
+            "out_rate": f"{data['out_rate']:.1f}/s",
+            "e2e": f"{data['e2e']:.0f} ms",
         }
         for column in self.COLUMNS:
             self.tables[key][column].config(text=fmt.get(column, data[column]))
@@ -338,6 +475,10 @@ class ReceiverApp:
         self.video.stop()
         self.audio.stop()
         self.loop.quit()
+        try:
+            netem.clear()
+        except Exception:
+            pass
         self.root.destroy()
 
 

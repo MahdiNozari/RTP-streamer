@@ -1,4 +1,6 @@
+import json
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk
 
@@ -11,6 +13,7 @@ from gi.repository import Gst, GLib, GstVideo
 Gst.init(None)
 
 DEST = "127.0.0.1"
+EPOCH_FILE = "/tmp/rtp_epoch.json"
 
 VIDEO_DEVICE = "/dev/video0"
 CAMERA = (1280, 720, 30)
@@ -23,6 +26,25 @@ VIDEO_MODES = {
 }
 VIDEO_BITRATES = (500, 1000, 2000, 4000)
 AUDIO_BITRATES = (32, 64, 128)
+
+
+def mark_epoch(pipeline, key):
+    """Write the wall-clock time of pipeline running-time zero."""
+    pipeline.get_state(5 * Gst.SECOND)
+    clock = pipeline.get_clock()
+    if clock is None:
+        return
+    running = clock.get_time() - pipeline.get_base_time()
+    epoch = time.time() - running / 1e9
+
+    try:
+        with open(EPOCH_FILE) as handle:
+            data = json.load(handle)
+    except Exception:
+        data = {}
+    data[key] = epoch
+    with open(EPOCH_FILE, "w") as handle:
+        json.dump(data, handle)
 
 
 # ---------------------------------------------------------------- video
@@ -53,7 +75,8 @@ class VideoSender:
             valve name=valve_h264 drop={'false' if self.codec == 'h264' else 'true'} !
             x264enc name=video_encoder tune=zerolatency bitrate={self.bitrate}
               speed-preset=ultrafast key-int-max=30 !
-            h264parse ! rtph264pay name=pay_h264 pt={self.H264_PT} config-interval=1 !
+            h264parse ! rtph264pay name=pay_h264 pt={self.H264_PT}
+              config-interval=1 timestamp-offset=0 !
             fun.
 
             split. ! queue name=q_vp8 leaky=downstream max-size-buffers=5
@@ -61,7 +84,7 @@ class VideoSender:
             valve name=valve_vp8 drop={'false' if self.codec == 'vp8' else 'true'} !
             vp8enc name=vp8_encoder deadline=1 cpu-used=8
               target-bitrate={self.bitrate * 1000} keyframe-max-dist=30 !
-            rtpvp8pay name=pay_vp8 pt={self.VP8_PT} !
+            rtpvp8pay name=pay_vp8 pt={self.VP8_PT} timestamp-offset=0 !
             fun.
 
             funnel name=fun ! rtpbin.send_rtp_sink_0
@@ -75,6 +98,7 @@ class VideoSender:
             return
         self.pipeline = Gst.parse_launch(self._description())
         self.pipeline.set_state(Gst.State.PLAYING)
+        mark_epoch(self.pipeline, "video")
 
     def stop(self):
         if self.pipeline is None:
@@ -145,7 +169,7 @@ class AudioSender:
             valve name=valve_opus drop={'false' if self.codec == 'opus' else 'true'} !
             audioconvert ! audioresample !
             opusenc name=audio_encoder bitrate={self.bitrate * 1000} frame-size=20 !
-            rtpopuspay name=pay_opus pt={self.OPUS_PT} !
+            rtpopuspay name=pay_opus pt={self.OPUS_PT} timestamp-offset=0 !
             afun.
 
             asplit. ! queue name=q_pcmu leaky=downstream max-size-buffers=10
@@ -153,7 +177,8 @@ class AudioSender:
             valve name=valve_pcmu drop={'false' if self.codec == 'pcmu' else 'true'} !
             audioconvert ! audioresample !
             audio/x-raw,rate=8000,channels=1 !
-            mulawenc ! rtppcmupay name=pay_pcmu pt={self.PCMU_PT} !
+            mulawenc ! rtppcmupay name=pay_pcmu pt={self.PCMU_PT}
+              timestamp-offset=0 !
             afun.
 
             funnel name=afun ! rtpbin.send_rtp_sink_0
@@ -167,6 +192,7 @@ class AudioSender:
             return
         self.pipeline = Gst.parse_launch(self._description())
         self.pipeline.set_state(Gst.State.PLAYING)
+        mark_epoch(self.pipeline, "audio")
 
     def stop(self):
         if self.pipeline is None:
@@ -221,7 +247,8 @@ class SenderApp:
     def _combo(self, parent, label, values, default, row, callback):
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2)
         var = tk.StringVar(value=str(default))
-        box = ttk.Combobox(parent, textvariable=var, values=[str(v) for v in values],
+        box = ttk.Combobox(parent, textvariable=var,
+                           values=[str(v) for v in values],
                            state="readonly", width=14)
         box.grid(row=row, column=1, padx=6, pady=2)
         box.bind("<<ComboboxSelected>>", lambda e: callback(var.get()))
